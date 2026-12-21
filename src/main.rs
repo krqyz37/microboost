@@ -285,6 +285,7 @@ struct MicroboostApp {
     ring_buffer: Arc<SpscRing>,
     pipeline_active: Arc<Mutex<bool>>,
     live_gain: Arc<Mutex<f32>>,       // Shared gain: updated without restarting pipeline
+    rage: Arc<Mutex<bool>>,
     live_input_rms: Arc<Mutex<f32>>,  // Raw input level for visualizer
     live_output_rms: Arc<Mutex<f32>>, // Boosted output level for visualizer
     input_history: Vec<f32>,   // Rolling waveform history (RMS values)
@@ -395,6 +396,7 @@ impl MicroboostApp {
             ring_buffer: Arc::new(SpscRing::new(RING_SIZE)),
             pipeline_active: Arc::new(Mutex::new(false)),
             live_gain: Arc::new(Mutex::new(1.0)),
+            rage: Arc::new(Mutex::new(false)),
             live_input_rms: Arc::new(Mutex::new(0.0)),
             live_output_rms: Arc::new(Mutex::new(0.0)),
             input_history: vec![0.0; 120],
@@ -649,6 +651,7 @@ impl MicroboostApp {
         let ring = self.ring_buffer.clone();
         let active = self.pipeline_active.clone();
         let gain_shared = self.live_gain.clone();
+        let rage_shared = self.rage.clone();
         let input_rms = self.live_input_rms.clone();
         let output_rms = self.live_output_rms.clone();
         let ng = self.noise_gate.clone();
@@ -657,7 +660,7 @@ impl MicroboostApp {
         *self.live_gain.lock().unwrap() = self.boost as f32 / 100.0;
 
         let in_stream_config: cpal::StreamConfig = in_config.into();
-        let mut lim_env: f32 = 1.0;
+        let mut lim_env: [f32; 3] = [0.0, 1.0, 0.0];
         let input_stream = input_device.build_input_stream(
             &in_stream_config,
             move |data: &[f32], _| {
@@ -665,6 +668,7 @@ impl MicroboostApp {
                     return;
                 }
                 let gain = *gain_shared.lock().unwrap();
+                let rage = *rage_shared.lock().unwrap();
                 let lim = &mut lim_env;
                 let mut gate = ng.lock().unwrap();
                 let mut sum_raw = 0.0f32;
@@ -672,7 +676,7 @@ impl MicroboostApp {
                 let mut count = 0usize;
                 for chunk in data.chunks(in_channels) {
                     let mono = chunk[0];
-                    let boosted = soft_limit(mono * gain, lim);
+                    let boosted = if rage { rage_fx(mono * gain) } else { soft_limit(mono * gain, lim) };
                     // Apply noise gate after boost
                     let gated = gate.process(boosted);
                     ring.push(gated);
@@ -1088,7 +1092,7 @@ impl MicroboostApp {
                     let input_channels = supported_config.channels() as usize;
                     let gain = self.boost as f32 / 100.0;
 
-                    let mut rec_lim: f32 = 1.0;
+                    let mut rec_lim: [f32; 3] = [0.0, 1.0, 0.0];
                     if let Ok(stream) = device.build_input_stream(
                         &config,
                         move |data: &[f32], _| {
@@ -1734,6 +1738,15 @@ impl MicroboostApp {
 
         ui.add_space(4.0);
 
+        ui.horizontal(|ui| {
+            let mut r = *self.rage.lock().unwrap();
+            let label = egui::RichText::new("RAGE MODE").strong().color(egui::Color32::from_rgb(255, 60, 60));
+            if ui.checkbox(&mut r, label).changed() {
+                *self.rage.lock().unwrap() = r;
+            }
+        });
+        ui.add_space(4.0);
+
         // Noise gate
         if self.ng_calibrating {
             let elapsed = self.ng_cal_start
@@ -2093,17 +2106,32 @@ impl MicroboostApp {
 }
 
 
-/// Yumuşak limiter: tepe 0.89'u aşınca kazancı anında düşürür, ~60 ms'de geri bırakır.
-/// Sert clamp gibi dalgayı kırpmadığı için ses kesilmez/cızırdamaz.
+/// Kompresör + limiter + yumuşak tavan. Yüksek seste sesi kırpmak/kesmek yerine
+/// önce sıkıştırır (-12 dB üstü 4:1), sonra yavaş bırakan limiter ile tavanda tutar.
 #[inline]
-fn soft_limit(x: f32, env: &mut f32) -> f32 {
-    const CEIL: f32 = 0.89;
+fn soft_limit(x: f32, st: &mut [f32; 3]) -> f32 {
+    // st[0] = kompresör zarfı, st[1] = limiter kazancı
     let a = x.abs();
-    let target = if a * *env > CEIL { CEIL / a } else { 1.0 };
-    if target < *env {
-        *env = target;
+    let c = if a > st[0] { 0.0104 } else { 0.0000833 }; // 2 ms atak, 250 ms bırakma
+    st[0] += (a - st[0]) * c;
+    const THR: f32 = 0.25;
+    let cg = if st[0] > THR { (THR / st[0]).powf(0.75) } else { 1.0 };
+    let y = x * cg;
+    let ya = y.abs();
+    let target = if ya > 0.85 { 0.85 / ya } else { 1.0 };
+    if target < st[1] {
+        st[1] += (target - st[1]) * 0.5;
     } else {
-        *env += (target - *env) * 0.0004;
+        st[1] += (target - st[1]) * 0.0002; // ~100 ms bırakma
     }
-    (x * *env).clamp(-0.99, 0.99)
+    let z = y * st[1];
+    let za = z.abs();
+    let out = if za > 0.9 { z.signum() * (0.9 + 0.09 * ((za - 0.9) / 0.09).tanh()) } else { z };
+    out.clamp(-0.99, 0.99)
+}
+
+/// RAGE MODE: sesi bilerek aşırı sürüp doyurur (overdrive) — gür, sert, öfkeli ses.
+#[inline]
+fn rage_fx(x: f32) -> f32 {
+    0.95 * (x * 4.0).tanh()
 }
