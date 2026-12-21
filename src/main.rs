@@ -676,7 +676,7 @@ impl MicroboostApp {
                 let mut count = 0usize;
                 for chunk in data.chunks(in_channels) {
                     let mono = chunk[0];
-                    let boosted = if rage { rage_fx(mono * gain) } else { soft_limit(mono * gain, lim) };
+                    let boosted = if rage { rage_fx(mono, gain, lim) } else { soft_limit(mono * gain, lim) };
                     // Apply noise gate after boost
                     let gated = gate.process(boosted);
                     ring.push(gated);
@@ -2118,7 +2118,7 @@ fn soft_limit(x: f32, st: &mut [f32; 3]) -> f32 {
     let cg = if st[0] > THR { (THR / st[0]).powf(0.75) } else { 1.0 };
     let y = x * cg;
     let ya = y.abs();
-    let target = if ya > 0.85 { 0.85 / ya } else { 1.0 };
+    let target = if ya > 0.65 { 0.65 / ya } else { 1.0 };
     if target < st[1] {
         st[1] += (target - st[1]) * 0.5;
     } else {
@@ -2126,12 +2126,19 @@ fn soft_limit(x: f32, st: &mut [f32; 3]) -> f32 {
     }
     let z = y * st[1];
     let za = z.abs();
-    let out = if za > 0.9 { z.signum() * (0.9 + 0.09 * ((za - 0.9) / 0.09).tanh()) } else { z };
-    out.clamp(-0.99, 0.99)
+    let out = if za > 0.7 { z.signum() * (0.7 + 0.08 * ((za - 0.7) / 0.08).tanh()) } else { z };
+    out.clamp(-0.8, 0.8)
 }
 
-/// RAGE MODE: sesi bilerek aşırı sürüp doyurur (overdrive) — gür, sert, öfkeli ses.
+/// RAGE MODE: konuşurken sesi sert/gür overdrive yapar; susunca kapı kapanır
+/// (arka plan gürültüsü tavana yapışıp Discord/Valorant filtresine takılmasın).
 #[inline]
-fn rage_fx(x: f32) -> f32 {
-    0.95 * (x * 4.0).tanh()
+fn rage_fx(mono: f32, gain: f32, st: &mut [f32; 3]) -> f32 {
+    let a = mono.abs();
+    let c = if a > st[2] { 0.02 } else { 0.0002 }; // hızlı açıl, ~100 ms kapan
+    st[2] += (a - st[2]) * c;
+    const OPEN: f32 = 0.02; // ~-34 dBFS ham giriş: bunun altı gürültü sayılır
+    let g = if st[2] >= OPEN { 1.0 } else { (st[2] / OPEN).powi(3) };
+    let drive = (gain * 1.5).max(2.0);
+    0.7 * (mono * drive).tanh() * g
 }
