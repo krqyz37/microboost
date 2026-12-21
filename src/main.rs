@@ -657,6 +657,7 @@ impl MicroboostApp {
         *self.live_gain.lock().unwrap() = self.boost as f32 / 100.0;
 
         let in_stream_config: cpal::StreamConfig = in_config.into();
+        let mut lim_env: f32 = 1.0;
         let input_stream = input_device.build_input_stream(
             &in_stream_config,
             move |data: &[f32], _| {
@@ -664,13 +665,14 @@ impl MicroboostApp {
                     return;
                 }
                 let gain = *gain_shared.lock().unwrap();
+                let lim = &mut lim_env;
                 let mut gate = ng.lock().unwrap();
                 let mut sum_raw = 0.0f32;
                 let mut sum_out = 0.0f32;
                 let mut count = 0usize;
                 for chunk in data.chunks(in_channels) {
                     let mono = chunk[0];
-                    let boosted = (mono * gain).clamp(-1.0, 1.0);
+                    let boosted = soft_limit(mono * gain, lim);
                     // Apply noise gate after boost
                     let gated = gate.process(boosted);
                     ring.push(gated);
@@ -924,7 +926,7 @@ impl MicroboostApp {
         // Calculate needed boost
         let needed = TARGET_RMS / raw_rms;
         let boost_pct = (needed * 100.0).round() as u32;
-        let boost_pct = boost_pct.clamp(10, 500);
+        let boost_pct = boost_pct.clamp(10, 1000);
 
         let raw_db = 20.0 * raw_rms.log10();
         let boosted_rms = (raw_rms * boost_pct as f32 / 100.0).min(1.0);
@@ -1086,15 +1088,17 @@ impl MicroboostApp {
                     let input_channels = supported_config.channels() as usize;
                     let gain = self.boost as f32 / 100.0;
 
+                    let mut rec_lim: f32 = 1.0;
                     if let Ok(stream) = device.build_input_stream(
                         &config,
                         move |data: &[f32], _| {
                             if *active.lock().unwrap() {
                                 let mut s = samples.lock().unwrap();
+                                let lim = &mut rec_lim;
                                 for chunk in data.chunks(input_channels) {
                                     let mono =
                                         chunk[0];
-                                    s.push((mono * gain).clamp(-1.0, 1.0));
+                                    s.push(soft_limit(mono * gain, lim));
                                 }
                             }
                         },
@@ -1477,7 +1481,7 @@ impl MicroboostApp {
         ui.add_space(8.0);
 
         // Boost slider (capped at 500%, manual entry for higher)
-        let boost_presets = [10, 25, 50, 100, 150, 200, 300, 400, 500];
+        let boost_presets = [10, 50, 100, 200, 300, 500, 700, 1000];
         let prev_boost = self.boost;
         ui.horizontal(|ui| {
             ui.label("Boost:");
@@ -1501,12 +1505,12 @@ impl MicroboostApp {
         ui.add_space(4.0);
 
         // Slider caps at 500%
-        let slider_val = self.boost.clamp(10, 500);
+        let slider_val = self.boost.clamp(10, 1000);
         let mut slider_boost = slider_val;
         ui.push_id("boost_slider", |ui| {
             ui.spacing_mut().slider_width = 340.0;
             let resp = ui.add(
-                egui::Slider::new(&mut slider_boost, 10..=500)
+                egui::Slider::new(&mut slider_boost, 10..=1000)
                     .show_value(false)
                     .step_by(10.0)
                     .trailing_fill(true),
@@ -1696,10 +1700,10 @@ impl MicroboostApp {
                             .color(egui::Color32::from_rgb(255, 200, 60)));
                     });
 
-                    if boost_val >= 500 {
+                    if boost_val >= 1000 {
                         ui.label(
                             egui::RichText::new(
-                                "Capped at 5x. Use manual entry above for higher values.",
+                                "Capped at 10x.",
                             )
                             .small()
                             .color(egui::Color32::from_rgb(180, 180, 120)),
@@ -2086,4 +2090,20 @@ impl MicroboostApp {
                 .color(egui::Color32::from_rgb(90, 90, 100)),
         );
     }
+}
+
+
+/// Yumuşak limiter: tepe 0.89'u aşınca kazancı anında düşürür, ~60 ms'de geri bırakır.
+/// Sert clamp gibi dalgayı kırpmadığı için ses kesilmez/cızırdamaz.
+#[inline]
+fn soft_limit(x: f32, env: &mut f32) -> f32 {
+    const CEIL: f32 = 0.89;
+    let a = x.abs();
+    let target = if a * *env > CEIL { CEIL / a } else { 1.0 };
+    if target < *env {
+        *env = target;
+    } else {
+        *env += (target - *env) * 0.0004;
+    }
+    (x * *env).clamp(-0.99, 0.99)
 }
